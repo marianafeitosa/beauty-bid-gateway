@@ -9,7 +9,7 @@ on:
 
 jobs:
   build-native-image:
-    name: Build GraalVM + Docker Hub
+    name: Build GraalVM + Docker Hub + Render
     runs-on: ubuntu-latest
 
     timeout-minutes: 90
@@ -46,3 +46,8 @@ jobs:
           tags: |
             ${{ secrets.DOCKERHUB_USERNAME }}/beauty-bid-gateway:latest
             ${{ secrets.DOCKERHUB_USERNAME }}/beauty-bid-gateway:${{ github.sha }}
+
+      - name: Deploy automático no Render
+        run: |
+          curl --fail --show-error --silent \
+            -X POST "${{ secrets.RENDER_DEPLOY_HOOK }}"
