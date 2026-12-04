@@ -1,0 +1,68 @@
+server:
+  port: ${PORT:8080}
+
+spring:
+  application:
+    name: api-gateway
+
+  main:
+    web-application-type: reactive
+
+  cloud:
+    gateway:
+      server:
+        webflux:
+
+          globalcors:
+            add-to-simple-url-handler-mapping: true
+
+            cors-configurations:
+              '[/**]':
+                allowedOrigins:
+                  - "http://localhost:5173"
+                  - "${FRONTEND_URL:http://localhost:5173}"
+
+                allowedMethods:
+                  - GET
+                  - POST
+                  - PUT
+                  - DELETE
+                  - OPTIONS
+
+                allowedHeaders:
+                  - "*"
+
+                allowCredentials: true
+
+          routes:
+
+            - id: login-service
+              uri: ${LOGIN_URL:http://localhost:8081}
+              predicates:
+                - Path=/api/auth/**
+              filters:
+                - StripPrefix=1
+
+            - id: vendas-service
+              uri: ${VENDAS_URL:http://localhost:8082}
+              predicates:
+                - Path=/api/leiloes/**
+              filters:
+                - StripPrefix=1
+
+            - id: transacao-service
+              uri: ${TRANSACAO_URL:http://localhost:8083}
+              predicates:
+                - Path=/api/transacoes/**
+              filters:
+                - StripPrefix=1
+
+            - id: relatorio-service
+              uri: ${RELATORIO_URL:http://localhost:8084}
+              predicates:
+                - Path=/api/relatorios/**
+              filters:
+                - StripPrefix=1
+
+jwt:
+  secret: ${JWT_SECRET}
