@@ -1,10 +1,5 @@
 package com.leilao.gateway.filter;
 
-import io.jsonwebtoken.Claims;
-import io.jsonwebtoken.Jwts;
-
-import io.jsonwebtoken.security.Keys;
-
 import org.springframework.beans.factory.annotation.Value;
 
 import org.springframework.cloud.gateway.filter.GatewayFilterChain;
@@ -22,9 +17,19 @@ import org.springframework.web.server.ServerWebExchange;
 
 import reactor.core.publisher.Mono;
 
-import javax.crypto.SecretKey;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 
 import java.nio.charset.StandardCharsets;
+
+import java.security.MessageDigest;
+
+import java.time.Instant;
+
+import java.util.Base64;
+
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 @Component
 public class AuthFilter
@@ -32,6 +37,26 @@ public class AuthFilter
 
     @Value("${jwt.secret}")
     private String secret;
+
+    private static final Pattern SUB_PATTERN =
+            Pattern.compile(
+                    "\"sub\"\\s*:\\s*\"([^\"]+)\""
+            );
+
+    private static final Pattern ROLE_PATTERN =
+            Pattern.compile(
+                    "\"role\"\\s*:\\s*\"([^\"]+)\""
+            );
+
+    private static final Pattern EXP_PATTERN =
+            Pattern.compile(
+                    "\"exp\"\\s*:\\s*(\\d+)"
+            );
+
+    private static final Pattern ALG_PATTERN =
+            Pattern.compile(
+                    "\"alg\"\\s*:\\s*\"HS256\""
+            );
 
 
     @Override
@@ -53,8 +78,8 @@ public class AuthFilter
 
 
         /*
-         * Requisições OPTIONS são usadas pelo navegador
-         * para CORS.
+         * OPTIONS é usado pelo navegador
+         * para requisições CORS.
          */
         if (
                 HttpMethod.OPTIONS.equals(method)
@@ -67,16 +92,12 @@ public class AuthFilter
 
 
         /*
-         * Rotas públicas de autenticação.
+         * LOGIN E CADASTRO SÃO PÚBLICOS.
          */
         if (
-                path.equals(
-                        "/api/auth/login"
-                )
-                ||
-                path.equals(
-                        "/api/auth/register"
-                )
+                "/api/auth/login".equals(path)
+                        ||
+                        "/api/auth/register".equals(path)
         ) {
 
             return chain.filter(
@@ -88,17 +109,12 @@ public class AuthFilter
 
 
         /*
-         * Consulta de leilões pode ser pública.
-         *
-         * GET /api/leiloes
-         * GET /api/leiloes/{id}
-         *
-         * Mas GET dos lances não será público.
+         * CONSULTA DE LEILÕES É PÚBLICA.
          */
         if (
                 HttpMethod.GET.equals(method)
-                &&
-                rotaPublicaDeLeilao(path)
+                        &&
+                        rotaPublicaDeLeilao(path)
         ) {
 
             return chain.filter(
@@ -110,7 +126,8 @@ public class AuthFilter
 
 
         /*
-         * Daqui para baixo precisa estar logado.
+         * A PARTIR DAQUI:
+         * usuário precisa estar autenticado.
          */
         HttpCookie cookie =
                 exchange
@@ -131,31 +148,28 @@ public class AuthFilter
 
         try {
 
-            Claims claims =
+            JwtDados dados =
                     validarToken(
                             cookie.getValue()
                     );
 
             String usuarioId =
-                    claims.getSubject();
+                    dados.usuarioId();
 
             String role =
-                    claims.get(
-                            "role",
-                            String.class
-                    );
+                    dados.role();
 
 
             /*
-             * Regras de ADM.
+             * ROTAS EXCLUSIVAS DE ADM.
              */
             if (
                     precisaSerAdm(
                             path,
                             method
                     )
-                    &&
-                    !"ADM".equals(role)
+                            &&
+                            !"ADM".equals(role)
             ) {
 
                 return negar(
@@ -166,11 +180,9 @@ public class AuthFilter
 
 
             /*
-             * Nunca confiamos em headers enviados
-             * diretamente pelo cliente.
-             *
-             * Primeiro removemos.
-             * Depois criamos usando o JWT válido.
+             * Remove headers possivelmente enviados
+             * pelo navegador e cria headers confiáveis
+             * com os dados do JWT validado.
              */
             ServerWebExchange novoExchange =
                     exchange
@@ -179,7 +191,6 @@ public class AuthFilter
                                     exchange
                                             .getRequest()
                                             .mutate()
-
                                             .headers(
                                                     headers -> {
 
@@ -202,10 +213,8 @@ public class AuthFilter
                                                         );
                                                     }
                                             )
-
                                             .build()
                             )
-
                             .build();
 
 
@@ -215,9 +224,6 @@ public class AuthFilter
 
         } catch (Exception e) {
 
-            /*
-             * JWT inválido, expirado ou adulterado.
-             */
             return negar(
                     exchange,
                     HttpStatus.UNAUTHORIZED
@@ -227,38 +233,207 @@ public class AuthFilter
 
 
     /*
-     * Valida assinatura e validade do JWT.
+     * VALIDA O JWT HS256 SEM DEPENDER
+     * DE REFLECTION DO JJWT.
      */
-    private Claims validarToken(
+    private JwtDados validarToken(
             String token
-    ) {
+    ) throws Exception {
 
-        SecretKey key =
-                Keys.hmacShaKeyFor(
-                        secret.getBytes(
-                                StandardCharsets.UTF_8
-                        )
+        String[] partes =
+                token.split(
+                        "\\.",
+                        -1
                 );
 
-        return Jwts
-                .parser()
+        if (partes.length != 3) {
 
-                .verifyWith(key)
+            throw new IllegalArgumentException(
+                    "JWT inválido"
+            );
+        }
 
-                .build()
 
-                .parseSignedClaims(token)
+        String headerJson =
+                new String(
+                        Base64
+                                .getUrlDecoder()
+                                .decode(
+                                        partes[0]
+                                ),
+                        StandardCharsets.UTF_8
+                );
 
-                .getPayload();
+
+        if (
+                !ALG_PATTERN
+                        .matcher(headerJson)
+                        .find()
+        ) {
+
+            throw new IllegalArgumentException(
+                    "Algoritmo JWT inválido"
+            );
+        }
+
+
+        String conteudo =
+                partes[0]
+                        + "."
+                        + partes[1];
+
+
+        byte[] assinaturaEsperada =
+                gerarAssinatura(
+                        conteudo
+                );
+
+
+        byte[] assinaturaRecebida =
+                Base64
+                        .getUrlDecoder()
+                        .decode(
+                                partes[2]
+                        );
+
+
+        if (
+                !MessageDigest.isEqual(
+                        assinaturaEsperada,
+                        assinaturaRecebida
+                )
+        ) {
+
+            throw new IllegalArgumentException(
+                    "Assinatura JWT inválida"
+            );
+        }
+
+
+        String payloadJson =
+                new String(
+                        Base64
+                                .getUrlDecoder()
+                                .decode(
+                                        partes[1]
+                                ),
+                        StandardCharsets.UTF_8
+                );
+
+
+        String usuarioId =
+                extrairTexto(
+                        payloadJson,
+                        SUB_PATTERN
+                );
+
+
+        String role =
+                extrairTexto(
+                        payloadJson,
+                        ROLE_PATTERN
+                );
+
+
+        long expiracao =
+                extrairNumero(
+                        payloadJson,
+                        EXP_PATTERN
+                );
+
+
+        long agora =
+                Instant
+                        .now()
+                        .getEpochSecond();
+
+
+        if (agora >= expiracao) {
+
+            throw new IllegalArgumentException(
+                    "JWT expirado"
+            );
+        }
+
+
+        return new JwtDados(
+                usuarioId,
+                role
+        );
     }
 
 
-    /*
-     * GET de leilão público.
-     *
-     * Bloqueamos especificamente URLs contendo
-     * /lances.
-     */
+    private byte[] gerarAssinatura(
+            String conteudo
+    ) throws Exception {
+
+        Mac mac =
+                Mac.getInstance(
+                        "HmacSHA256"
+                );
+
+        SecretKeySpec chave =
+                new SecretKeySpec(
+                        secret.getBytes(
+                                StandardCharsets.UTF_8
+                        ),
+                        "HmacSHA256"
+                );
+
+        mac.init(chave);
+
+        return mac.doFinal(
+                conteudo.getBytes(
+                        StandardCharsets.UTF_8
+                )
+        );
+    }
+
+
+    private String extrairTexto(
+            String json,
+            Pattern pattern
+    ) {
+
+        Matcher matcher =
+                pattern.matcher(
+                        json
+                );
+
+        if (!matcher.find()) {
+
+            throw new IllegalArgumentException(
+                    "Claim JWT ausente"
+            );
+        }
+
+        return matcher.group(1);
+    }
+
+
+    private long extrairNumero(
+            String json,
+            Pattern pattern
+    ) {
+
+        Matcher matcher =
+                pattern.matcher(
+                        json
+                );
+
+        if (!matcher.find()) {
+
+            throw new IllegalArgumentException(
+                    "Claim JWT ausente"
+            );
+        }
+
+        return Long.parseLong(
+                matcher.group(1)
+        );
+    }
+
+
     private boolean rotaPublicaDeLeilao(
             String path
     ) {
@@ -268,6 +443,7 @@ public class AuthFilter
                         "/api/leiloes"
                 )
         ) {
+
             return false;
         }
 
@@ -277,17 +453,11 @@ public class AuthFilter
     }
 
 
-    /*
-     * Define quais operações precisam de ADM.
-     */
     private boolean precisaSerAdm(
             String path,
             HttpMethod method
     ) {
 
-        /*
-         * Relatórios são exclusivos do ADM.
-         */
         if (
                 path.startsWith(
                         "/api/relatorios"
@@ -298,9 +468,6 @@ public class AuthFilter
         }
 
 
-        /*
-         * CRUD administrativo de usuários.
-         */
         if (
                 path.startsWith(
                         "/api/auth/usuarios"
@@ -311,20 +478,14 @@ public class AuthFilter
         }
 
 
-        /*
-         * Criar, alterar ou excluir leilão
-         * é função do ADM.
-         *
-         * POST de /lances NÃO entra aqui.
-         */
         if (
                 path.startsWith(
                         "/api/leiloes"
                 )
-                &&
-                !path.contains(
-                        "/lances"
-                )
+                        &&
+                        !path.contains(
+                                "/lances"
+                        )
         ) {
 
             return HttpMethod.POST.equals(method)
@@ -339,9 +500,6 @@ public class AuthFilter
     }
 
 
-    /*
-     * Remove tentativa de falsificação de usuário.
-     */
     private ServerWebExchange limparHeadersInternos(
             ServerWebExchange exchange
     ) {
@@ -370,9 +528,6 @@ public class AuthFilter
     }
 
 
-    /*
-     * Retorna 401 ou 403.
-     */
     private Mono<Void> negar(
             ServerWebExchange exchange,
             HttpStatus status
@@ -380,7 +535,9 @@ public class AuthFilter
 
         exchange
                 .getResponse()
-                .setStatusCode(status);
+                .setStatusCode(
+                        status
+                );
 
         return exchange
                 .getResponse()
@@ -388,11 +545,16 @@ public class AuthFilter
     }
 
 
-    /*
-     * Faz este filtro rodar cedo.
-     */
     @Override
     public int getOrder() {
+
         return -1;
+    }
+
+
+    private record JwtDados(
+            String usuarioId,
+            String role
+    ) {
     }
 }
